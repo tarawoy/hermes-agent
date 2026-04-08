@@ -4744,6 +4744,10 @@ class AIAgent:
                 fb_default_headers = None
                 if hasattr(fb_client, "_default_headers") and fb_client._default_headers:
                     fb_default_headers = dict(fb_client._default_headers)
+                if not fb_default_headers:
+                    fb_headers = getattr(fb_client, "_custom_headers", None) or getattr(fb_client, "default_headers", None)
+                    if fb_headers:
+                        fb_default_headers = dict(fb_headers)
                 if fb_proxy:
                     fb_client_kwargs = {
                         "api_key": effective_api_key,
