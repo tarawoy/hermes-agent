@@ -750,6 +750,7 @@ def cmd_model(args):
     from hermes_cli.config import load_config, get_env_value
 
     config = load_config()
+    config = _migrate_custom_provider_proxy_fields(config)
     current_model = config.get("model")
     if isinstance(current_model, dict):
         current_model = current_model.get("default", "")
@@ -783,6 +784,8 @@ def cmd_model(args):
         "openrouter": "OpenRouter",
         "nous": "Nous Portal",
         "openai-codex": "OpenAI Codex",
+        "antigravity": "Google Antigravity (OAuth)",
+        "google-gemini-cli": "Google Gemini (OAuth)",
         "copilot-acp": "GitHub Copilot ACP",
         "copilot": "GitHub Copilot",
         "anthropic": "Anthropic",
@@ -810,6 +813,8 @@ def cmd_model(args):
         ("openrouter", "OpenRouter (100+ models, pay-per-use)"),
         ("nous", "Nous Portal (Nous Research subscription)"),
         ("openai-codex", "OpenAI Codex"),
+        ("antigravity", "Google Antigravity (OAuth / Code Assist backend)"),
+        ("google-gemini-cli", "Google Gemini CLI OAuth (Code Assist backend)"),
         ("copilot-acp", "GitHub Copilot ACP (spawns `copilot --acp --stdio`)"),
         ("copilot", "GitHub Copilot (uses GITHUB_TOKEN or gh auth token)"),
         ("anthropic", "Anthropic (Claude models — API key or Claude Code)"),
@@ -827,7 +832,7 @@ def cmd_model(args):
 
     # Add user-defined custom providers from config.yaml
     custom_providers_cfg = config.get("custom_providers") or []
-    _custom_provider_map = {}  # key → {name, base_url, api_key}
+    _custom_provider_map = {}  # key → {name, base_url, api_key, proxy}
     if isinstance(custom_providers_cfg, list):
         for entry in custom_providers_cfg:
             if not isinstance(entry, dict):
@@ -840,13 +845,16 @@ def cmd_model(args):
             key = "custom:" + name.lower().replace(" ", "-")
             short_url = base_url.replace("https://", "").replace("http://", "").rstrip("/")
             saved_model = entry.get("model", "")
+            saved_proxy = str(entry.get("proxy", "") or "").strip()
             model_hint = f" — {saved_model}" if saved_model else ""
-            providers.append((key, f"{name} ({short_url}){model_hint}"))
+            proxy_hint = " [proxy]" if saved_proxy else " [direct]"
+            providers.append((key, f"{name} ({short_url}){model_hint}{proxy_hint}"))
             _custom_provider_map[key] = {
                 "name": name,
                 "base_url": base_url,
                 "api_key": entry.get("api_key", ""),
                 "model": saved_model,
+                "proxy": saved_proxy,
             }
 
     # Always add the manual custom endpoint option last
@@ -881,6 +889,10 @@ def cmd_model(args):
         _model_flow_nous(config, current_model)
     elif selected_provider == "openai-codex":
         _model_flow_openai_codex(config, current_model)
+    elif selected_provider == "antigravity":
+        _model_flow_antigravity(config, current_model)
+    elif selected_provider == "google-gemini-cli":
+        _model_flow_google_gemini_cli(config, current_model)
     elif selected_provider == "copilot-acp":
         _model_flow_copilot_acp(config, current_model)
     elif selected_provider == "copilot":
@@ -914,7 +926,9 @@ def _prompt_provider_choice(choices):
         idx = menu.show()
         print()
         return idx
-    except (ImportError, NotImplementedError):
+    except (ImportError, NotImplementedError, OSError, FileNotFoundError, Exception):
+        # Some minimal environments (e.g. OpenWrt) lack tput/terminfo.
+        # Fall back to plain numbered input instead of crashing.
         pass
 
     # Fallback: numbered list
@@ -936,6 +950,35 @@ def _prompt_provider_choice(choices):
         except (KeyboardInterrupt, EOFError):
             print()
             return None
+
+
+def _migrate_custom_provider_proxy_fields(config):
+    """Ensure every custom profile has an explicit proxy field."""
+    from hermes_cli.config import save_config
+
+    if not isinstance(config, dict):
+        return config
+    providers = config.get("custom_providers")
+    if not isinstance(providers, list):
+        return config
+
+    changed = False
+    for entry in providers:
+        if not isinstance(entry, dict):
+            continue
+        if "proxy" not in entry:
+            entry["proxy"] = ""
+            changed = True
+        else:
+            normalized = str(entry.get("proxy", "") or "").strip()
+            if entry.get("proxy") != normalized:
+                entry["proxy"] = normalized
+                changed = True
+
+    if changed:
+        config["custom_providers"] = providers
+        save_config(config)
+    return config
 
 
 def _model_flow_openrouter(config, current_model=""):
@@ -1113,6 +1156,141 @@ def _model_flow_openai_codex(config, current_model=""):
 
 
 
+def _model_flow_google_gemini_cli(_config, current_model=""):
+    """Google Gemini OAuth via Cloud Code Assist."""
+    from hermes_cli.auth import (
+        DEFAULT_GEMINI_CLOUDCODE_BASE_URL,
+        get_gemini_oauth_auth_status,
+        resolve_gemini_oauth_runtime_credentials,
+        _prompt_model_selection,
+        _save_model_choice,
+        _update_config_for_provider,
+    )
+
+    status = get_gemini_oauth_auth_status()
+    if not status.get("logged_in"):
+        try:
+            from agent.google_oauth import resolve_project_id_from_env, start_oauth_flow
+
+            env_project = resolve_project_id_from_env()
+            start_oauth_flow(force_relogin=True, project_id=env_project)
+        except Exception as exc:
+            print(f"OAuth login failed: {exc}")
+            return
+
+    try:
+        creds = resolve_gemini_oauth_runtime_credentials(force_refresh=False)
+        project_id = creds.get("project_id", "")
+        if project_id:
+            print(f"Using GCP project: {project_id}")
+    except Exception as exc:
+        print(f"Failed to resolve Gemini credentials: {exc}")
+        return
+
+    models = list(_PROVIDER_MODELS.get("google-gemini-cli") or [])
+    default = current_model or (models[0] if models else "gemini-2.5-flash")
+    selected = _prompt_model_selection(models, current_model=default)
+    if selected:
+        _save_model_choice(selected)
+        _update_config_for_provider("google-gemini-cli", DEFAULT_GEMINI_CLOUDCODE_BASE_URL)
+        print(f"Default model set to: {selected} (via Google Gemini OAuth)")
+    else:
+        print("No change.")
+
+
+def _model_flow_antigravity(_config, current_model=""):
+    """Google Antigravity OAuth via Cloud Code Assist endpoints."""
+    from hermes_cli.auth import (
+        DEFAULT_ANTIGRAVITY_CLOUDCODE_BASE_URL,
+        get_antigravity_auth_status,
+        resolve_antigravity_runtime_credentials,
+        _prompt_model_selection,
+        _save_model_choice,
+        _update_config_for_provider,
+    )
+
+    status = get_antigravity_auth_status()
+    if not status.get("logged_in"):
+        try:
+            from agent.antigravity_oauth import resolve_project_id_from_env, start_oauth_flow
+
+            env_project = resolve_project_id_from_env()
+            start_oauth_flow(force_relogin=True, project_id=env_project)
+        except Exception as exc:
+            print(f"OAuth login failed: {exc}")
+            return
+
+    try:
+        creds = resolve_antigravity_runtime_credentials(force_refresh=False)
+        project_id = creds.get("project_id", "")
+        if project_id:
+            print(f"Using GCP project: {project_id}")
+    except Exception as exc:
+        print(f"Failed to resolve Antigravity credentials: {exc}")
+        return
+
+    models = list(_PROVIDER_MODELS.get("antigravity") or [])
+    default = current_model or (models[0] if models else "gemini-3.1-pro-low")
+    selected = _prompt_model_selection(models, current_model=default)
+    if selected:
+        _save_model_choice(selected)
+        _update_config_for_provider("antigravity", DEFAULT_ANTIGRAVITY_CLOUDCODE_BASE_URL)
+        print(f"Default model set to: {selected} (via Google Antigravity OAuth)")
+    else:
+        print("No change.")
+
+
+def _prompt_proxy_value(default_proxy: str = "") -> str:
+    """Prompt for proxy mode and return proxy URL (empty string = no proxy)."""
+    current = str(default_proxy or "").strip()
+    print()
+    print("Proxy mode:")
+    options = [
+        "Use saved setting",
+        "No proxy (direct connection)",
+        "Set proxy URL",
+    ]
+    try:
+        from simple_term_menu import TerminalMenu
+
+        menu = TerminalMenu(
+            [f"  {o}" for o in options],
+            cursor_index=0,
+            menu_cursor="-> ",
+            menu_cursor_style=("fg_green", "bold"),
+            menu_highlight_style=("fg_green",),
+            cycle_cursor=True,
+            clear_screen=False,
+            title=f"Current proxy: {current or '(none)'}",
+        )
+        idx = menu.show()
+        print()
+    except (ImportError, NotImplementedError, OSError, FileNotFoundError, Exception):
+        for i, opt in enumerate(options, 1):
+            print(f"  {i}. {opt}")
+        print()
+        try:
+            val = input(f"Choice [1-{len(options)}]: ").strip()
+            idx = int(val) - 1 if val else 0
+        except (ValueError, KeyboardInterrupt, EOFError):
+            idx = 0
+
+    if idx == 1:
+        return ""
+    if idx == 2:
+        try:
+            entered = input(f"Proxy URL [{current or 'e.g. http://127.0.0.1:7890'}]: ").strip()
+        except (KeyboardInterrupt, EOFError):
+            print()
+            return current
+        proxy_value = entered or current
+        if proxy_value and "://" not in proxy_value:
+            print(f"Invalid proxy URL: {proxy_value} (must include scheme, e.g. http://)")
+            return current
+        return proxy_value
+    return current
+
+
 def _model_flow_custom(config):
     """Custom endpoint: collect URL, API key, and model name.
 
@@ -1124,6 +1302,8 @@ def _model_flow_custom(config):
 
     current_url = get_env_value("OPENAI_BASE_URL") or ""
     current_key = get_env_value("OPENAI_API_KEY") or ""
+    model_cfg = config.get("model") if isinstance(config.get("model"), dict) else {}
+    current_proxy = str(model_cfg.get("proxy", "") or "").strip() if isinstance(model_cfg, dict) else ""
 
     print("Custom OpenAI-compatible endpoint configuration:")
     if current_url:
@@ -1140,6 +1320,8 @@ def _model_flow_custom(config):
     except (KeyboardInterrupt, EOFError):
         print("\nCancelled.")
         return
+
+    selected_proxy = _prompt_proxy_value(current_proxy)
 
     context_length = None
     if context_length_str:
@@ -1162,6 +1344,27 @@ def _model_flow_custom(config):
         return
 
     effective_key = api_key or current_key
+
+    # Hint: local OpenAI-compatible servers usually require /v1 in base_url.
+    _url_lower = effective_url.rstrip("/").lower()
+    _looks_local = any(
+        h in _url_lower
+        for h in ("localhost", "127.0.0.1", "0.0.0.0", ":11434", ":8080", ":5000")
+    )
+    if _looks_local and not _url_lower.endswith("/v1"):
+        print()
+        print("  Hint: this local endpoint may need '/v1' in the URL.")
+        print(f"  e.g. {effective_url.rstrip('/')}/v1")
+        try:
+            _add_v1 = input("  Add /v1 now? [Y/n]: ").strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            _add_v1 = "n"
+        if _add_v1 in ("", "y", "yes"):
+            effective_url = effective_url.rstrip("/") + "/v1"
+            if base_url:
+                base_url = effective_url
+            print(f"  Updated URL: {effective_url}")
+        print()
 
     from hermes_cli.models import probe_api_models
 
@@ -1203,6 +1406,7 @@ def _model_flow_custom(config):
             cfg["model"] = model
         model["provider"] = "custom"
         model["base_url"] = effective_url
+        model["proxy"] = selected_proxy
         save_config(cfg)
         deactivate_provider()
 
@@ -1213,10 +1417,16 @@ def _model_flow_custom(config):
         print("Endpoint saved. Use `/model` in chat or `hermes model` to set a model.")
 
     # Auto-save to custom_providers so it appears in the menu next time
-    _save_custom_provider(effective_url, effective_key, model_name or "", context_length=context_length)
+    _save_custom_provider(
+        effective_url,
+        effective_key,
+        model_name or "",
+        context_length=context_length,
+        proxy=selected_proxy,
+    )
 
 
-def _save_custom_provider(base_url, api_key="", model="", context_length=None):
+def _save_custom_provider(base_url, api_key="", model="", context_length=None, proxy=""):
     """Save a custom endpoint to custom_providers in config.yaml.
 
     Deduplicates by base_url — if the URL already exists, updates the
@@ -1243,6 +1453,10 @@ def _save_custom_provider(base_url, api_key="", model="", context_length=None):
                     models_cfg = {}
                 models_cfg[model] = {"context_length": context_length}
                 entry["models"] = models_cfg
+                changed = True
+            normalized_proxy = str(proxy or "").strip()
+            if entry.get("proxy", "") != normalized_proxy:
+                entry["proxy"] = normalized_proxy
                 changed = True
             if changed:
                 cfg["custom_providers"] = providers
@@ -1271,6 +1485,9 @@ def _save_custom_provider(base_url, api_key="", model="", context_length=None):
         entry["model"] = model
     if model and context_length:
         entry["models"] = {model: {"context_length": context_length}}
+    normalized_proxy = str(proxy or "").strip()
+    if normalized_proxy:
+        entry["proxy"] = normalized_proxy
 
     providers.append(entry)
     cfg["custom_providers"] = providers
@@ -1347,6 +1564,7 @@ def _model_flow_named_custom(config, provider_info):
     base_url = provider_info["base_url"]
     api_key = provider_info.get("api_key", "")
     saved_model = provider_info.get("model", "")
+    selected_proxy = _prompt_proxy_value(provider_info.get("proxy", ""))
 
     # If a model is saved, just activate immediately — no probing needed
     if saved_model:
@@ -1362,8 +1580,11 @@ def _model_flow_named_custom(config, provider_info):
             cfg["model"] = model
         model["provider"] = "custom"
         model["base_url"] = base_url
+        model["proxy"] = selected_proxy
         save_config(cfg)
         deactivate_provider()
+
+        _save_custom_provider(base_url, api_key, saved_model, proxy=selected_proxy)
 
         print(f"✅ Switched to: {saved_model}")
         print(f"   Provider: {name} ({base_url})")
@@ -1436,11 +1657,12 @@ def _model_flow_named_custom(config, provider_info):
         cfg["model"] = model
     model["provider"] = "custom"
     model["base_url"] = base_url
+    model["proxy"] = selected_proxy
     save_config(cfg)
     deactivate_provider()
 
     # Save model name to the custom_providers entry for next time
-    _save_custom_provider(base_url, api_key, model_name)
+    _save_custom_provider(base_url, api_key, model_name, proxy=selected_proxy)
 
     print(f"\n✅ Model set to: {model_name}")
     print(f"   Provider: {name} ({base_url})")
@@ -1466,6 +1688,19 @@ _PROVIDER_MODELS = {
         "claude-haiku-4.5",
         "gemini-2.5-pro",
         "grok-code-fast-1",
+    ],
+    "google-gemini-cli": [
+        "gemini-2.5-pro",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+    ],
+    "antigravity": [
+        "gemini-3.1-pro-low",
+        "gemini-3.1-pro-high",
+        "gemini-3-flash",
+        "gemini-3.1-flash-image",
+        "claude-sonnet-4-6",
+        "claude-opus-4-6-thinking",
     ],
     "zai": [
         "glm-5",

@@ -250,6 +250,7 @@ def _resolve_runtime_agent_kwargs() -> dict:
     return {
         "api_key": runtime.get("api_key"),
         "base_url": runtime.get("base_url"),
+        "proxy": runtime.get("proxy"),
         "provider": runtime.get("provider"),
         "api_mode": runtime.get("api_mode"),
         "command": runtime.get("command"),
@@ -357,6 +358,7 @@ class GatewayRunner:
         # Track running agents per session for interrupt support
         # Key: session_key, Value: AIAgent instance
         self._running_agents: Dict[str, Any] = {}
+        self._running_agents_ts: Dict[str, float] = {}
         self._pending_messages: Dict[str, str] = {}  # Queued messages during interrupt
 
         # Cache AIAgent instances per session to preserve prompt caching.
@@ -694,6 +696,7 @@ class GatewayRunner:
             "model": model,
             "api_key": runtime_kwargs.get("api_key"),
             "base_url": runtime_kwargs.get("base_url"),
+            "proxy": runtime_kwargs.get("proxy"),
             "provider": runtime_kwargs.get("provider"),
             "api_mode": runtime_kwargs.get("api_mode"),
             "command": runtime_kwargs.get("command"),
@@ -1608,6 +1611,7 @@ class GatewayRunner:
                 self._pending_messages.pop(_quick_key, None)
                 if _quick_key in self._running_agents:
                     del self._running_agents[_quick_key]
+                self._running_agents_ts.pop(_quick_key, None)
                 logger.info("HARD STOP for session %s — session lock released", _quick_key[:20])
                 return "⚡ Force-stopped. The session is unlocked — you can send a new message."
 
@@ -1631,6 +1635,7 @@ class GatewayRunner:
                 # doesn't think an agent is still active.
                 if _quick_key in self._running_agents:
                     del self._running_agents[_quick_key]
+                self._running_agents_ts.pop(_quick_key, None)
                 return await self._handle_reset_command(event)
 
             # /queue <prompt> — queue without interrupting
@@ -1671,6 +1676,38 @@ class GatewayRunner:
                         adapter._pending_messages[_quick_key] = event
                 return None
 
+            _telegram_followup_grace = float(
+                os.getenv("HERMES_TELEGRAM_FOLLOWUP_GRACE_SECONDS", "3.0")
+            )
+            _started_at = self._running_agents_ts.get(_quick_key, 0.0)
+            if (
+                source.platform == Platform.TELEGRAM
+                and event.message_type == MessageType.TEXT
+                and not event.get_command()
+                and _telegram_followup_grace > 0
+                and _started_at
+                and (time.time() - _started_at) <= _telegram_followup_grace
+            ):
+                logger.debug(
+                    "Telegram follow-up arrived %.2fs after run start for %s — queueing without interrupt",
+                    time.time() - _started_at,
+                    _quick_key[:20],
+                )
+                adapter = self.adapters.get(source.platform)
+                if adapter:
+                    if _quick_key in adapter._pending_messages:
+                        existing = adapter._pending_messages[_quick_key]
+                        if getattr(existing, "message_type", None) == MessageType.TEXT:
+                            new_text = (event.text or "").strip()
+                            if new_text:
+                                old_text = (existing.text or "").strip()
+                                existing.text = f"{old_text}\n{new_text}" if old_text else new_text
+                        else:
+                            adapter._pending_messages[_quick_key] = event
+                    else:
+                        adapter._pending_messages[_quick_key] = event
+                return None
+
             running_agent = self._running_agents.get(_quick_key)
             if running_agent is _AGENT_PENDING_SENTINEL:
                 # Agent is being set up but not ready yet.
@@ -1678,6 +1715,7 @@ class GatewayRunner:
                     # Force-clean the sentinel so the session is unlocked.
                     if _quick_key in self._running_agents:
                         del self._running_agents[_quick_key]
+                    self._running_agents_ts.pop(_quick_key, None)
                     logger.info("HARD STOP (pending) for session %s — sentinel cleared", _quick_key[:20])
                     return "⚡ Force-stopped. The agent was still starting — session unlocked."
                 # Queue the message so it will be picked up after the
@@ -1773,6 +1811,9 @@ class GatewayRunner:
 
         if canonical == "usage":
             return await self._handle_usage_command(event)
+
+        if canonical == "gquota":
+            return await self._handle_gquota_command(event)
 
         if canonical == "insights":
             return await self._handle_insights_command(event)
@@ -1890,6 +1931,7 @@ class GatewayRunner:
         # "already running" guard and spin up a duplicate agent for the
         # same session — corrupting the transcript.
         self._running_agents[_quick_key] = _AGENT_PENDING_SENTINEL
+        self._running_agents_ts[_quick_key] = time.time()
 
         try:
             return await self._handle_message_with_agent(event, source, _quick_key)
@@ -1900,6 +1942,7 @@ class GatewayRunner:
             # not linger or the session would be permanently locked out.
             if self._running_agents.get(_quick_key) is _AGENT_PENDING_SENTINEL:
                 del self._running_agents[_quick_key]
+                self._running_agents_ts.pop(_quick_key, None)
 
     async def _handle_message_with_agent(self, event, source, _quick_key: str):
         """Inner handler that runs under the _running_agents sentinel guard."""
@@ -2943,6 +2986,7 @@ class GatewayRunner:
             # Force-clean the sentinel so the session is unlocked.
             if session_key in self._running_agents:
                 del self._running_agents[session_key]
+            self._running_agents_ts.pop(session_key, None)
             logger.info("HARD STOP (pending) for session %s — sentinel cleared", session_key[:20])
             return "⚡ Force-stopped. The agent was still starting — session unlocked."
         if agent:
@@ -2951,6 +2995,7 @@ class GatewayRunner:
             # keep it locked forever.
             if session_key in self._running_agents:
                 del self._running_agents[session_key]
+            self._running_agents_ts.pop(session_key, None)
             return "⚡ Force-stopped. The session is unlocked — you can send a new message."
         else:
             return "No active task to stop."
@@ -4146,6 +4191,7 @@ class GatewayRunner:
         # Clear any running agent for this session key
         if session_key in self._running_agents:
             del self._running_agents[session_key]
+            self._running_agents_ts.pop(session_key, None)
 
         # Switch the session entry to point at the old session
         new_entry = self.session_store.switch_session(session_key, target_id)
@@ -4199,11 +4245,86 @@ class GatewayRunner:
             )
         return "No usage data available for this session."
 
+    async def _handle_gquota_command(self, event: MessageEvent) -> str:
+        """Handle /gquota command -- show Google/Antigravity quota buckets."""
+        try:
+            import yaml
+            from hermes_cli.auth import (
+                resolve_antigravity_runtime_credentials,
+                resolve_gemini_oauth_runtime_credentials,
+            )
+            from agent.google_code_assist import (
+                retrieve_antigravity_quota,
+                retrieve_user_quota,
+            )
+        except Exception as e:
+            return f"Failed to load quota modules: {e}"
+
+        provider = "google-gemini-cli"
+        try:
+            cfg_path = _hermes_home / "config.yaml"
+            if cfg_path.exists():
+                with open(cfg_path, encoding="utf-8") as f:
+                    cfg = yaml.safe_load(f) or {}
+                model_cfg = cfg.get("model", {})
+                if isinstance(model_cfg, dict):
+                    provider = (model_cfg.get("provider") or provider).strip()
+        except Exception:
+            pass
+
+        if provider not in ("google-gemini-cli", "antigravity"):
+            return (
+                "⚠️ /gquota works with `google-gemini-cli` or `antigravity` providers.\n"
+                f"Current provider: `{provider}`"
+            )
+
+        try:
+            creds = (
+                resolve_antigravity_runtime_credentials()
+                if provider == "antigravity"
+                else resolve_gemini_oauth_runtime_credentials()
+            )
+            token = creds.get("api_key", "")
+            project_id = creds.get("project_id", "")
+            if provider == "antigravity":
+                buckets = retrieve_antigravity_quota(token, project_id=project_id)
+            else:
+                buckets = retrieve_user_quota(token, project_id=project_id)
+        except Exception as e:
+            return f"Failed to fetch quota: {e}"
+
+        lines = [f"📊 **Google Quota** (`{provider}`)"]
+        if project_id:
+            lines.append(f"Project: `{project_id}`")
+        lines.append("")
+        if not buckets:
+            lines.append("No quota buckets returned.")
+            return "\n".join(lines)
+
+        try:
+            buckets = sorted(buckets, key=lambda b: b.remaining_fraction)
+        except Exception:
+            pass
+        lines.append("Model | Remaining | Token Type | Reset")
+        lines.append("---|---:|---|---")
+        for b in buckets[:20]:
+            model_id = (getattr(b, "model_id", "") or "")
+            token_type = getattr(b, "token_type", "") or "-"
+            frac = float(getattr(b, "remaining_fraction", 0.0) or 0.0)
+            pct = max(0.0, min(100.0, frac * 100.0))
+            reset_at = getattr(b, "reset_time_iso", "") or "-"
+            lines.append(f"`{model_id}` | `{pct:.1f}%` | `{token_type}` | `{reset_at}`")
+        return "\n".join(lines)
+
     async def _handle_insights_command(self, event: MessageEvent) -> str:
         """Handle /insights command -- show usage insights and analytics."""
         import asyncio as _asyncio
 
         args = event.get_command_args().strip()
+        # Telegram/iOS may auto-convert "--days"/"--source" to Unicode dashes.
+        # Normalize those forms back to ASCII flags before parsing.
+        import re as _re
+        args = _re.sub(r'[\u2012\u2013\u2014\u2015](days|source)', r'--\1', args)
         days = 30
         source = None
 
@@ -4874,6 +4995,7 @@ class GatewayRunner:
                 model,
                 _api_key_fingerprint,
                 runtime.get("base_url", ""),
+                runtime.get("proxy", ""),
                 runtime.get("provider", ""),
                 runtime.get("api_mode", ""),
                 sorted(enabled_toolsets) if enabled_toolsets else [],
@@ -5642,6 +5764,7 @@ class GatewayRunner:
             tracking_task.cancel()
             if session_key and session_key in self._running_agents:
                 del self._running_agents[session_key]
+                self._running_agents_ts.pop(session_key, None)
             
             # Wait for cancelled tasks
             for task in [progress_task, interrupt_monitor, tracking_task]:
